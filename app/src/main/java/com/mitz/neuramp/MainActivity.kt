@@ -2,6 +2,7 @@ package com.mitz.neuramp
 
 import android.Manifest
 import android.app.Activity
+import android.app.Dialog
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
@@ -21,6 +22,8 @@ import android.text.style.UnderlineSpan
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
+import android.view.Window
+import android.view.WindowManager
 import android.view.inputmethod.EditorInfo
 import android.widget.AbsListView
 import android.widget.BaseAdapter
@@ -35,6 +38,7 @@ import android.widget.Toast
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlin.random.Random
 
 class MainActivity : Activity(), Player.Listener {
     private val M = ViewGroup.LayoutParams.MATCH_PARENT
@@ -43,8 +47,9 @@ class MainActivity : Activity(), Player.Listener {
     private lateinit var s: Skin
     private val ui = Handler(Looper.getMainLooper())
     private var page = 0
-    private val pages = arrayOfNulls<View>(4)
+    private val pages = arrayOfNulls<View>(5)
     private val tabs = ArrayList<TextView>()
+    private var tabIds = IntArray(0)
     private lateinit var pageFrame: FrameLayout
 
     // biblioteca
@@ -66,6 +71,21 @@ class MainActivity : Activity(), Player.Listener {
     private lateinit var shuffleBtn: IconBtn
     private lateinit var repeatBtn: IconBtn
     private var artUri: Uri? = null
+    private lateinit var queueTv: TextView
+
+    // playlists (página 4)
+    private var openPl: Playlist? = null
+    private lateinit var plHeader: LinearLayout
+    private lateinit var plEmpty: TextView
+    private lateinit var plList: ListView
+    private val plAdapter = PlAdapter()
+
+    // modo "escolher faixas pra playlist" na biblioteca
+    private var pickTarget: Playlist? = null
+    private val picked = ArrayList<Track>()
+    private val pickedUris = HashSet<String>()
+    private lateinit var pickBanner: LinearLayout
+    private lateinit var pickTv: TextView
 
     // mini player
     private lateinit var miniTitle: TextView
@@ -103,6 +123,7 @@ class MainActivity : Activity(), Player.Listener {
     private var hexLock = false
 
     private class RowH(val t: TextView, val sub: TextView, val dur: TextView)
+    private class Opt(val label: String, val f: () -> Unit)
 
     // ============================================================ ciclo de vida
 
@@ -110,6 +131,7 @@ class MainActivity : Activity(), Player.Listener {
         super.onCreate(b)
         Prefs.init(this)
         Player.init(this)
+        Playlists.init(this)
         val w98 = Prefs.win98
         s = Skin(this, w98, Prefs.palette(w98))
         editPal = s.p.copy()
@@ -155,7 +177,12 @@ class MainActivity : Activity(), Player.Listener {
 
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
-        if (page != 0) showPage(0) else super.onBackPressed()
+        when {
+            pickTarget != null -> finishPick(false)
+            page == 4 && openPl != null -> { openPl = null; renderPlaylists() }
+            page != 0 -> showPage(0)
+            else -> super.onBackPressed()
+        }
     }
 
     private val tick = object : Runnable {
@@ -233,7 +260,7 @@ class MainActivity : Activity(), Player.Listener {
         val line = View(this)
         line.setBackgroundColor(withAlpha(s.p.accent2, 0x66))
         root.addView(line, lp(M, dp(1)).apply { topMargin = dp(6); bottomMargin = dp(8) })
-        root.addView(tabRow(arrayOf("LIB", "PLAY", "EQ", "CFG")))
+        root.addView(tabRow(arrayOf("LIB", "LISTAS", "PLAY", "EQ", "CFG"), intArrayOf(0, 4, 1, 2, 3)))
         root.addView(buildPages(), lp(M, 0, 1f).apply { topMargin = dp(8); bottomMargin = dp(8) })
         root.addView(buildMini())
         return root
@@ -268,7 +295,7 @@ class MainActivity : Activity(), Player.Listener {
         }
         win.addView(menu)
 
-        win.addView(tabRow(arrayOf("Biblioteca", "Tocando", "Equalizador", "Opções")), lp(M, W).apply { topMargin = dp(2) })
+        win.addView(tabRow(arrayOf("Músicas", "Listas", "Tocando", "EQ", "Opções"), intArrayOf(0, 4, 1, 2, 3)), lp(M, W).apply { topMargin = dp(2) })
         val content = buildPages()
         content.setPadding(dp(6), dp(6), dp(6), dp(6))
         content.background = Bevel(s, Bevel.RAISED, s.p.panel)
@@ -355,12 +382,13 @@ class MainActivity : Activity(), Player.Listener {
         return bar
     }
 
-    private fun tabRow(names: Array<String>): View {
+    private fun tabRow(names: Array<String>, ids: IntArray): View {
         val row = hbox()
         tabs.clear()
+        tabIds = ids
         names.forEachIndexed { i, n ->
-            val t = s.button(n) { showPage(i) }
-            if (s.w98) t.setPadding(dp(4), dp(6), dp(4), dp(6))
+            val t = s.button(n) { showPage(ids[i]) }
+            t.setPadding(dp(if (s.w98) 4 else 2), dp(6), dp(if (s.w98) 4 else 2), dp(6))
             tabs.add(t)
             row.addView(t, lp(0, W, 1f).apply { if (i > 0) leftMargin = dp(if (s.w98) 2 else 6) })
         }
@@ -370,7 +398,7 @@ class MainActivity : Activity(), Player.Listener {
     private fun buildPages(): FrameLayout {
         val f = FrameLayout(this)
         pageFrame = f
-        val list = listOf(buildLibrary(), buildPlayer(), buildEq(), buildConfig())
+        val list = listOf(buildLibrary(), buildPlayer(), buildEq(), buildConfig(), buildPlaylists())
         list.forEachIndexed { i, v ->
             pages[i] = v
             f.addView(v, FrameLayout.LayoutParams(M, M))
@@ -387,14 +415,27 @@ class MainActivity : Activity(), Player.Listener {
         }
         page = i
         pages.forEachIndexed { k, v -> v?.visibility = if (k == i) View.VISIBLE else View.GONE }
-        tabs.forEachIndexed { k, t -> s.style(t, k == i) }
+        tabs.forEachIndexed { k, t -> s.style(t, tabIds.getOrNull(k) == i) }
         if (i == 2) refreshEq()
+        if (i == 4) renderPlaylists()
     }
 
     // ============================================================ biblioteca
 
     private fun buildLibrary(): View {
         val v = vbox()
+        pickBanner = hbox()
+        pickBanner.background = if (s.w98) ColorDrawable(s.p.accent) else Chamfer(s, withAlpha(s.p.accent2, 0x22), s.p.accent2, dp(8))
+        pickBanner.setPadding(dp(10), dp(6), dp(6), dp(6))
+        pickBanner.visibility = View.GONE
+        pickTv = label("", 12f, if (s.w98) s.titleText else s.p.accent2, true).apply {
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        pickBanner.addView(pickTv, lp(0, W, 1f))
+        pickBanner.addView(s.button(if (s.w98) "OK" else "SALVAR", !s.w98) { finishPick(true) }, lp(W, W).apply { leftMargin = dp(6) })
+        pickBanner.addView(s.button(if (s.w98) "Cancelar" else "X") { finishPick(false) }, lp(W, W).apply { leftMargin = dp(6) })
+        v.addView(pickBanner, lp(M, W).apply { bottomMargin = dp(6) })
         val row = hbox()
         search = EditText(this)
         s.field(search)
@@ -417,7 +458,17 @@ class MainActivity : Activity(), Player.Listener {
         listView.clipToPadding = true
         listView.isFastScrollEnabled = true
         listView.adapter = adapter
-        listView.setOnItemClickListener { _, _, pos, _ -> Player.playList(filtered, pos) }
+        listView.setOnItemClickListener { _, _, pos, _ ->
+            if (pickTarget != null) togglePick(filtered[pos])
+            else {
+                val q = search.text.toString().trim()
+                Player.playList(filtered, pos, if (q.isEmpty()) null else "Busca: $q")
+            }
+        }
+        listView.setOnItemLongClickListener { _, _, pos, _ ->
+            if (pickTarget == null) showAddTo(listOf(filtered[pos])) else togglePick(filtered[pos])
+            true
+        }
         v.addView(listView, lp(M, 0, 1f))
         return v
     }
@@ -432,23 +483,35 @@ class MainActivity : Activity(), Player.Listener {
             val h = row.tag as RowH
             val t = filtered[position]
             val cur = Player.current
+            val picking = pickTarget != null
             val isCur = cur != null && cur.uri == t.uri
-            h.t.text = if (isCur && !s.w98) "> ${t.title}" else t.title
+            val sel = picking && t.uri.toString() in pickedUris
+            h.t.text = when {
+                picking -> (if (sel) "[x] " else "[ ] ") + t.title
+                isCur && !s.w98 -> "> ${t.title}"
+                else -> t.title
+            }
             h.sub.text = if (t.album.isNotEmpty()) "${t.artist} · ${t.album}" else t.artist
             h.dur.text = if (t.duration > 0) fmt(t.duration.toInt()) else ""
-            if (s.w98) {
-                val fg = if (isCur) s.titleText else s.p.text
-                h.t.setTextColor(fg)
-                h.sub.setTextColor(if (isCur) fg else s.shadow)
-                h.dur.setTextColor(fg)
-                row.setBackgroundColor(if (isCur) s.p.accent else Color.TRANSPARENT)
-            } else {
-                h.t.setTextColor(if (isCur) s.p.accent else s.p.text)
-                h.sub.setTextColor(s.dim)
-                h.dur.setTextColor(if (isCur) s.p.accent else s.p.accent2)
-                row.setBackgroundColor(if (isCur) withAlpha(s.p.accent, 0x1E) else Color.TRANSPARENT)
-            }
+            paintRow(row, h, if (picking) sel else isCur, picking)
             return row
+        }
+    }
+
+    /** Destaque de linha: faixa atual (ou selecionada, no modo de escolha). */
+    private fun paintRow(row: View, h: RowH, hl: Boolean, alt: Boolean) {
+        if (s.w98) {
+            val fg = if (hl) s.titleText else s.p.text
+            h.t.setTextColor(fg)
+            h.sub.setTextColor(if (hl) fg else s.shadow)
+            h.dur.setTextColor(fg)
+            row.setBackgroundColor(if (hl) s.p.accent else Color.TRANSPARENT)
+        } else {
+            val c = if (alt) s.p.accent2 else s.p.accent
+            h.t.setTextColor(if (hl) c else s.p.text)
+            h.sub.setTextColor(s.dim)
+            h.dur.setTextColor(if (hl) c else s.p.accent2)
+            row.setBackgroundColor(if (hl) withAlpha(c, 0x1E) else Color.TRANSPARENT)
         }
     }
 
@@ -537,6 +600,10 @@ class MainActivity : Activity(), Player.Listener {
         } else {
             data.data?.let { uris.add(it) }
         }
+        // Guarda a permissão pra arquivos avulsos continuarem tocando de dentro das playlists
+        for (u in uris) {
+            try { contentResolver.takePersistableUriPermission(u, Intent.FLAG_GRANT_READ_URI_PERMISSION) } catch (e: Exception) {}
+        }
         if (uris.isNotEmpty()) {
             Player.playUris(uris)
             showPage(1)
@@ -597,6 +664,13 @@ class MainActivity : Activity(), Player.Listener {
             ctr.addView(btn, lp(W, W).apply { if (k > 0) leftMargin = dp(10) })
         }
         v.addView(ctr, lp(M, W).apply { topMargin = dp(10) })
+        val qrow = hbox()
+        queueTv = label("", 10f, s.dim).apply { maxLines = 2; ellipsize = TextUtils.TruncateAt.END }
+        qrow.addView(queueTv, lp(0, W, 1f))
+        qrow.addView(s.button(if (s.w98) "Adicionar à lista..." else "+ PLAYLIST") {
+            Player.current?.let { showAddTo(listOf(it)) }
+        }, lp(W, W).apply { leftMargin = dp(8) })
+        v.addView(qrow, lp(M, W).apply { topMargin = dp(14) })
         sc.addView(v, FrameLayout.LayoutParams(M, W))
         return sc
     }
@@ -657,7 +731,10 @@ class MainActivity : Activity(), Player.Listener {
                 }
             }
         }
+        val qn = Player.queueName
+        queueTv.text = if (t == null) "" else if (s.w98) "Fila: ${qn ?: "Biblioteca"}" else "// FILA: ${(qn ?: "biblioteca").uppercase()}"
         adapter.notifyDataSetChanged()
+        plAdapter.notifyDataSetChanged()
         refreshProgress()
     }
 
@@ -994,5 +1071,321 @@ class MainActivity : Activity(), Player.Listener {
         panel.addView(row, lp(M, W).apply { topMargin = dp(8); bottomMargin = if (ts.w98) dp(6) else 0 })
         outer.addView(panel, lp(M, W))
         previewBox.addView(outer, FrameLayout.LayoutParams(M, W))
+    }
+
+    // ============================================================ playlists
+
+    private fun buildPlaylists(): View {
+        val v = vbox()
+        plHeader = vbox()
+        v.addView(plHeader, lp(M, W))
+        plEmpty = label("", 12f, s.dim).apply {
+            gravity = Gravity.CENTER
+            setPadding(dp(8), dp(16), dp(8), dp(8))
+        }
+        v.addView(plEmpty, lp(M, W))
+        plList = ListView(this)
+        plList.divider = null
+        plList.selector = ColorDrawable(Color.TRANSPARENT)
+        plList.background = s.fieldBg()
+        val pd = if (s.w98) s.u * 3 else dp(4)
+        plList.setPadding(pd, pd, pd, pd)
+        plList.clipToPadding = true
+        plList.adapter = plAdapter
+        plList.setOnItemClickListener { _, _, pos, _ ->
+            val o = openPl
+            if (o == null) {
+                openPl = Playlists.all.getOrNull(pos)
+                renderPlaylists()
+            } else playFromPlaylist(o, pos, false)
+        }
+        plList.setOnItemLongClickListener { _, _, pos, _ ->
+            val o = openPl
+            if (o == null) Playlists.all.getOrNull(pos)?.let { playlistMenu(it) } else trackMenu(o, pos)
+            true
+        }
+        v.addView(plList, lp(M, 0, 1f).apply { topMargin = dp(8) })
+        return v
+    }
+
+    private fun renderPlaylists() {
+        plHeader.removeAllViews()
+        val o = openPl
+        if (o == null) {
+            val row = hbox()
+            row.addView(label(if (s.w98) "Minhas listas" else "// PLAYLISTS", 14f, if (s.w98) s.p.text else s.p.accent2, true), lp(0, W, 1f))
+            row.addView(s.button(if (s.w98) "Nova lista..." else "+ NOVA", !s.w98) { newPlaylist(null) })
+            plHeader.addView(row, lp(M, W))
+            plEmpty.text = if (s.w98) "Nenhuma lista ainda.\nToque em Nova lista... ou segure uma música na aba Músicas."
+            else "NENHUMA PLAYLIST NA MEMÓRIA\n// crie uma ou segure uma faixa na LIB"
+            plEmpty.visibility = if (Playlists.all.isEmpty()) View.VISIBLE else View.GONE
+        } else {
+            val row = hbox()
+            row.addView(s.button(if (s.w98) "< Voltar" else "<") { openPl = null; renderPlaylists() })
+            val tt = label(o.name, 15f, if (s.w98) s.p.text else s.p.accent, true).apply {
+                setSingleLine(true)
+                ellipsize = TextUtils.TruncateAt.END
+            }
+            row.addView(tt, lp(0, W, 1f).apply { leftMargin = dp(10) })
+            row.addView(s.button(if (s.w98) "Opções..." else "···") { playlistMenu(o) }, lp(W, W).apply { leftMargin = dp(6) })
+            plHeader.addView(row, lp(M, W))
+            plHeader.addView(label("${o.tracks.size} faixa(s) · ${fmtLong(o.totalMs())}", 11f, s.dim), lp(M, W).apply { topMargin = dp(4) })
+            val act = hbox()
+            act.addView(s.button(if (s.w98) "Tocar" else "TOCAR", !s.w98) { playFromPlaylist(o, 0, false) }, lp(0, W, 1f))
+            act.addView(s.button(if (s.w98) "Aleatório" else "ALEATÓRIO") { playFromPlaylist(o, 0, true) }, lp(0, W, 1f).apply { leftMargin = dp(6) })
+            act.addView(s.button(if (s.w98) "Adicionar..." else "+ FAIXAS") { startPick(o) }, lp(0, W, 1f).apply { leftMargin = dp(6) })
+            plHeader.addView(act, lp(M, W).apply { topMargin = dp(8) })
+            plEmpty.text = if (s.w98) "Lista vazia. Toque em Adicionar... pra escolher músicas."
+            else "PLAYLIST VAZIA // use + FAIXAS"
+            plEmpty.visibility = if (o.tracks.isEmpty()) View.VISIBLE else View.GONE
+        }
+        plAdapter.notifyDataSetChanged()
+    }
+
+    private inner class PlAdapter : BaseAdapter() {
+        override fun getCount(): Int = openPl?.tracks?.size ?: Playlists.all.size
+        override fun getItem(position: Int): Any = position
+        override fun getItemId(position: Int): Long = position.toLong()
+
+        override fun getView(position: Int, convertView: View?, parent: ViewGroup?): View {
+            val row = (convertView as? LinearLayout) ?: makeRow()
+            val h = row.tag as RowH
+            val o = openPl
+            val hl: Boolean
+            if (o == null) {
+                val p = Playlists.all[position]
+                h.t.text = if (s.w98) p.name else p.name.uppercase()
+                h.sub.text = "${p.tracks.size} faixa(s)"
+                h.dur.text = fmtLong(p.totalMs())
+                hl = Player.current != null && Player.queueName == p.name
+            } else {
+                val t = o.tracks[position]
+                h.t.text = "${position + 1}. ${t.title}"
+                h.sub.text = if (t.album.isNotEmpty()) "${t.artist} · ${t.album}" else t.artist
+                h.dur.text = if (t.duration > 0) fmt(t.duration.toInt()) else ""
+                hl = Player.queueName == o.name && Player.current?.uri == t.uri
+            }
+            paintRow(row, h, hl, false)
+            return row
+        }
+    }
+
+    private fun fmtLong(ms: Long): String = fmt(ms.coerceAtMost(Int.MAX_VALUE.toLong()).toInt())
+
+    private fun playFromPlaylist(p: Playlist, i: Int, shuffled: Boolean) {
+        val list = Playlists.resolve(p)
+        if (list.isEmpty()) { toast("Lista vazia"); return }
+        if (shuffled) {
+            Player.shuffle = true
+            Player.playList(list, Random.nextInt(list.size), p.name)
+        } else {
+            Player.playList(list, i, p.name)
+        }
+    }
+
+    private fun playlistMenu(p: Playlist) {
+        options(p.name, listOf(
+            Opt("Tocar") { playFromPlaylist(p, 0, false) },
+            Opt("Tocar aleatório") { playFromPlaylist(p, 0, true) },
+            Opt("Adicionar músicas") { openPl = p; startPick(p) },
+            Opt("Renomear") {
+                askText(if (s.w98) "Renomear lista" else "RENOMEAR", p.name) { n ->
+                    Playlists.rename(p, n)
+                    renderPlaylists()
+                }
+            },
+            Opt("Excluir") {
+                confirm(
+                    if (s.w98) "Excluir lista" else "EXCLUIR",
+                    "Excluir \"${p.name}\"? As músicas continuam no aparelho, só a lista some."
+                ) {
+                    Playlists.delete(p)
+                    if (openPl === p) openPl = null
+                    renderPlaylists()
+                }
+            }
+        ))
+    }
+
+    private fun trackMenu(p: Playlist, i: Int) {
+        val t = p.tracks.getOrNull(i) ?: return
+        options(t.title, listOf(
+            Opt("Tocar a partir daqui") { playFromPlaylist(p, i, false) },
+            Opt("Mover pra cima") { Playlists.move(p, i, -1); renderPlaylists() },
+            Opt("Mover pra baixo") { Playlists.move(p, i, 1); renderPlaylists() },
+            Opt("Remover da lista") { Playlists.removeAt(p, i); renderPlaylists() }
+        ))
+    }
+
+    private fun newPlaylist(tracks: List<Track>?) {
+        askText(if (s.w98) "Nova lista" else "NOVA PLAYLIST", "") { name ->
+            val p = Playlists.create(name)
+            if (tracks != null) {
+                val n = Playlists.add(p, tracks)
+                toast("$n faixa(s) em ${p.name}")
+            } else {
+                openPl = p
+            }
+            if (page == 4) renderPlaylists()
+        }
+    }
+
+    private fun showAddTo(tracks: List<Track>) {
+        popup(if (s.w98) "Adicionar à lista" else "ADICIONAR À PLAYLIST") { c, d ->
+            c.addView(label(if (tracks.size == 1) tracks[0].title else "${tracks.size} faixas", 12f, s.dim).apply {
+                setSingleLine(true)
+                ellipsize = TextUtils.TruncateAt.END
+            })
+            val inner = vbox()
+            for (p in Playlists.all) {
+                inner.addView(dlgButton(p.name) {
+                    d.dismiss()
+                    val n = Playlists.add(p, tracks)
+                    toast(if (n == 0) "Já estava em ${p.name}" else "$n faixa(s) adicionada(s) a ${p.name}")
+                    if (page == 4) renderPlaylists()
+                }, lp(M, W).apply { topMargin = dp(6) })
+            }
+            if (Playlists.all.size > 5) {
+                val sc = ScrollView(this)
+                sc.addView(inner)
+                c.addView(sc, lp(M, dp(280)))
+            } else c.addView(inner, lp(M, W))
+            c.addView(dlgButton(if (s.w98) "Nova lista..." else "+ nova playlist") {
+                d.dismiss()
+                newPlaylist(tracks)
+            }, lp(M, W).apply { topMargin = dp(12) })
+        }
+    }
+
+    // ---------- modo de escolha na biblioteca
+
+    private fun startPick(p: Playlist) {
+        pickTarget = p
+        picked.clear()
+        pickedUris.clear()
+        search.setText("")
+        pickBanner.visibility = View.VISIBLE
+        updatePickBanner()
+        showPage(0)
+        adapter.notifyDataSetChanged()
+    }
+
+    private fun togglePick(t: Track) {
+        val key = t.uri.toString()
+        if (pickedUris.remove(key)) picked.removeAll { it.uri.toString() == key }
+        else { pickedUris.add(key); picked.add(t) }
+        updatePickBanner()
+        adapter.notifyDataSetChanged()
+    }
+
+    private fun updatePickBanner() {
+        val p = pickTarget ?: return
+        pickTv.text = if (s.w98) "Adicionando a \"${p.name}\": ${picked.size} selecionada(s)"
+        else "+ ${p.name.uppercase()} // ${picked.size} SELECIONADA(S)"
+    }
+
+    private fun finishPick(save: Boolean) {
+        val p = pickTarget ?: return
+        if (save && picked.isNotEmpty()) {
+            val n = Playlists.add(p, ArrayList(picked))
+            toast("$n faixa(s) adicionada(s) a ${p.name}")
+        }
+        pickTarget = null
+        picked.clear()
+        pickedUris.clear()
+        pickBanner.visibility = View.GONE
+        adapter.notifyDataSetChanged()
+        if (save) {
+            openPl = p
+            showPage(4)
+        }
+    }
+
+    // ---------- janelinhas no estilo do tema
+
+    private fun popup(title: String, keyboard: Boolean = false, body: (LinearLayout, Dialog) -> Unit) {
+        val d = Dialog(this)
+        d.requestWindowFeature(Window.FEATURE_NO_TITLE)
+        val box = vbox()
+        box.background = if (s.w98) Bevel(s, Bevel.RAISED, s.p.panel) else Chamfer(s, s.p.panel, s.p.accent, dp(16))
+        val g = if (s.w98) s.u * 3 else dp(16)
+        box.setPadding(g, g, g, g)
+        if (s.w98) {
+            val bar = hbox()
+            bar.background = GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT, intArrayOf(s.p.accent, s.p.accent2))
+            bar.setPadding(dp(5), dp(3), dp(3), dp(3))
+            bar.addView(label(title, 13f, s.titleText, true).apply {
+                setSingleLine(true)
+                ellipsize = TextUtils.TruncateAt.END
+            }, lp(0, W, 1f))
+            bar.addView(winBtn("×", 2) { d.dismiss() })
+            box.addView(bar, lp(M, W))
+        } else {
+            box.addView(label("// ${title.uppercase()}", 14f, s.p.accent, true).apply {
+                setSingleLine(true)
+                ellipsize = TextUtils.TruncateAt.END
+            })
+        }
+        val content = vbox()
+        val side = if (s.w98) dp(8) else 0
+        content.setPadding(side, dp(10), side, if (s.w98) dp(8) else 0)
+        box.addView(content, lp(M, W))
+        body(content, d)
+        d.setContentView(box)
+        d.window?.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+        if (keyboard) d.window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE)
+        d.show()
+        d.window?.setLayout((resources.displayMetrics.widthPixels * 0.88f).toInt(), W)
+    }
+
+    private fun dlgButton(t: String, f: () -> Unit): TextView =
+        s.button(if (s.w98) t else t.uppercase(), false, f).apply {
+            gravity = Gravity.CENTER_VERTICAL or Gravity.START
+            ellipsize = TextUtils.TruncateAt.END
+        }
+
+    private fun options(title: String, opts: List<Opt>) {
+        popup(title) { c, d ->
+            opts.forEachIndexed { i, o ->
+                c.addView(dlgButton(o.label) { d.dismiss(); o.f() }, lp(M, W).apply { if (i > 0) topMargin = dp(6) })
+            }
+        }
+    }
+
+    private fun askText(title: String, initial: String, onOk: (String) -> Unit) {
+        popup(title, keyboard = true) { c, d ->
+            val et = EditText(this)
+            s.field(et)
+            et.hint = if (s.w98) "Nome da lista" else "> NOME_"
+            et.setText(initial)
+            et.setSelection(initial.length)
+            c.addView(et, lp(M, W))
+            val row = hbox()
+            row.gravity = Gravity.END or Gravity.CENTER_VERTICAL
+            row.addView(s.button(if (s.w98) "Cancelar" else "CANCELAR") { d.dismiss() })
+            row.addView(s.button("OK", !s.w98) {
+                val n = et.text.toString().trim()
+                if (n.isNotEmpty()) {
+                    d.dismiss()
+                    onOk(n)
+                }
+            }, lp(W, W).apply { leftMargin = dp(6) })
+            c.addView(row, lp(M, W).apply { topMargin = dp(12) })
+            et.requestFocus()
+        }
+    }
+
+    private fun confirm(title: String, msg: String, onOk: () -> Unit) {
+        popup(title) { c, d ->
+            c.addView(label(msg, 13f))
+            val row = hbox()
+            row.gravity = Gravity.END or Gravity.CENTER_VERTICAL
+            row.addView(s.button(if (s.w98) "Cancelar" else "CANCELAR") { d.dismiss() })
+            row.addView(s.button(if (s.w98) "Excluir" else "EXCLUIR", !s.w98) {
+                d.dismiss()
+                onOk()
+            }, lp(W, W).apply { leftMargin = dp(6) })
+            c.addView(row, lp(M, W).apply { topMargin = dp(14) })
+        }
     }
 }

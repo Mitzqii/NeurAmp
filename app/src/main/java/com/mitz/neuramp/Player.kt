@@ -48,6 +48,9 @@ object Player {
         private set
     var index = -1
         private set
+    /** De onde veio a fila atual (biblioteca, playlist X, arquivos avulsos...). */
+    var queueName: String? = null
+        private set
     var playing = false
         private set
     var prepared = false
@@ -104,14 +107,16 @@ object Player {
         val i = library.indexOfFirst { it.id == id }
         if (i >= 0) {
             queue = library
+            queueName = null
             index = i
             load(false, Prefs.lastPos)
         }
     }
 
-    fun playList(list: List<Track>, i: Int) {
+    fun playList(list: List<Track>, i: Int, name: String? = null) {
         if (list.isEmpty()) return
         queue = list
+        queueName = name
         index = i.coerceIn(0, list.lastIndex)
         history.clear()
         errors = 0
@@ -121,7 +126,7 @@ object Player {
     fun playUris(uris: List<Uri>) {
         Thread {
             val tracks = uris.mapIndexed { n, u -> Library.fromUri(app, u, n) }
-            main.post { playList(tracks, 0) }
+            main.post { playList(tracks, 0, "Arquivos avulsos") }
         }.start()
     }
 
